@@ -351,6 +351,25 @@ def onset_of(bt, by, s, label):
     return bt[0]
 
 
+def clamp(times, estimate):
+    """Move an onset to the closest reading that still satisfies confirm().
+
+    The onset estimate and the confirmation rule answer different questions: the estimate is where
+    the shape starts, the rule is whether enough of the record sits on each side of it. A shape can
+    start a day or two too early and lose its case to that, when a reading a day later would confirm
+    cleanly. Snapping to the nearest confirming reading keeps the answer and drops the answer's
+    excuse; the move is bounded by the readings themselves, so it stays on real timestamps.
+    """
+    best = None
+    for c in times:
+        if confirm(times, c) is None:
+            continue
+        d = abs(c - estimate)
+        if best is None or d < best[0]:
+            best = (d, c)
+    return None if best is None else best[1]
+
+
 def classify(t, v):
     mask = active_mask(v)
     times = [t[i] for i in range(len(t)) if mask[i]]
@@ -369,7 +388,11 @@ def classify(t, v):
     label = label_of(s, times, values)
     if label in ("no_change", "insufficient_data"):
         return label, None
-    return label, confirm(times, onset_of(bt, by, s, label))
+
+    onset = confirm(times, onset_of(bt, by, s, label))
+    if onset is None:
+        onset = clamp(times, onset_of(bt, by, s, label))
+    return label, onset
 
 
 def solve(t, v):
