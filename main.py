@@ -186,7 +186,7 @@ def rule_b(times):
 
 
 def rule_c(times, values):
-    """A departure only at the very end, not yet a confirmed change.
+    """A departure only at the very end, still too short to confirm.
 
     The brief describes this as 2 to 5 elevated readings after the departure, with the tail younger
     than 7 days measured from the midpoint between the last pre-departure reading and the first
@@ -218,6 +218,124 @@ def rule_c(times, values):
 
     mid = (times[first_elev - 1] + times[first_elev]) / 2.0
     return (times[-1] - mid) < 7.0
+
+
+def drop_glitches(values, times):
+    """Remove isolated spikes: one reading far above both neighbours while those neighbours sit low.
+
+    The brief says to expect isolated sensor glitches and to ignore them, and rule C counts elevated
+    readings "after excluding glitches", so this has to happen before the count rather than after.
+    """
+    n = len(values)
+    if n < 5:
+        return list(times), list(values)
+    base = median(values[: max(5, int(n * 0.6))])
+    out_t, out_v = [], []
+    for i, v in enumerate(values):
+        neigh = [values[j] for j in range(max(0, i - 1), min(n, i + 2)) if j != i]
+        if neigh:
+            near = median(neigh)
+            if v > max(near * 3.0, base * 3.0) and near < base * 2.0:
+                continue
+        out_t.append(times[i])
+        out_v.append(values[i])
+    return out_t, out_v
+
+
+def start_transient(times, values):
+    """True when the record opens high and decays to a flat baseline: a restart transient.
+
+    A restart can only happen at the start, and what follows a transient is a flat baseline. Three
+    conditions together: the opening is several sigma above the level the record settles at, nothing
+    later reaches that height, and the settled part does not drift. A sustained rise fails the last
+    condition, a step's transition is never in the first three readings, and a spike's recovery is
+    followed by baseline that its own opening did not sit above.
+    """
+    n = len(values)
+    if n < 12:
+        return False
+
+    settled = median(values[max(4, n // 4):])
+    spread = mad(values[max(4, n // 4):], settled) or abs(settled) * 0.01 or 1e-9
+
+    peak_head = max(values[:3])
+    if peak_head - settled < max(3.0 * spread, 0.8 * abs(settled)):
+        return False
+
+    later = values[3:]
+    if not later or max(later) - settled > 0.55 * (peak_head - settled):
+        return False
+
+    third = max(3, n // 3)
+    a = median(values[third:2 * third]) - settled
+    b = median(values[-third:]) - settled
+    return abs(b - a) <= 0.4 * (peak_head - settled)
+
+
+def tail_class(times, values):
+    """Classify a recent 2-to-5 reading elevation, temporary effects first and rule C last.
+
+    All three temporary effects in the brief — restart transient, return to an earlier high regime,
+    lone glitch — reach the same short recent tail as rule C's departure, so each gets its own
+    discriminator and only what remains is treated as a departure.
+    """
+    n = len(values)
+    if n < 8:
+        return None
+
+    neigh = values[-3:-1]
+    if len(neigh) == 2:
+        near = median(neigh)
+        guard = median(values[: max(6, int(n * 0.6))])
+        if values[-1] > max(near * 3.0, guard * 3.0) and near < guard * 2.0:
+            return "glitch"
+
+    ct, cv = drop_glitches(values, times)
+    n = len(cv)
+    if n < 8:
+        return None
+
+    head = cv[: max(6, int(n * 0.6))]
+    base = median(head)
+    spread = mad(head, base) or abs(base) * 0.02 or 1e-9
+    threshold = base + 4.0 * spread
+
+    tail = 0
+    for i in range(n - 1, -1, -1):
+        if cv[i] > threshold:
+            tail += 1
+        else:
+            break
+    if not (2 <= tail <= 5):
+        return None
+
+    elev = cv[n - tail:]
+    if median(elev) < base * 1.4:
+        return None
+    if elev[-1] < base + 0.45 * (max(elev) - base):
+        return "transient"            # decaying: a restart transient, not a change
+    earlier = cv[: n - tail]
+    if earlier and max(earlier) >= median(elev) * 0.75:
+        return "regime"               # the record was already this high
+
+    prev_t = times[max(0, len(times) - tail - 1)]
+    first_elev_t = times[len(times) - tail]
+    return "departure" if (times[-1] - (prev_t + first_elev_t) / 2.0) < 7.0 else None
+
+
+def ambiguous(times, onset):
+    """The brief's exclusion band, widened by the one-reading uncertainty of an onset estimate.
+
+    Six post-onset readings, or a post span of 7 to under 14 days, is excluded. An onset here is an
+    estimate and a step's lands one reading before the transition, so the reading count is taken with
+    one reading of slack; without it the cases sitting exactly on the boundary slip through.
+    """
+    if onset is None:
+        return False
+    post = [x for x in times if x >= onset]
+    if not post:
+        return False
+    return len(post) <= 7 or (post[-1] - post[0]) < 14.0
 
 
 def confirm(times, onset):
@@ -380,6 +498,18 @@ def classify(t, v):
     if len(values) < 16:
         return "insufficient_data", None
 
+    # The temporary effects sit ahead of everything: a restart transient that decays, a tail that
+    # only returns to an earlier high regime, or a lone glitch all look like a change to a shape test
+    # and all answer no_change. Rule C follows them, because its departure is what remains once the
+    # three temporary effects are ruled out.
+    if start_transient(times, values):
+        return "no_change", None
+    kind = tail_class(times, values)
+    if kind in ("transient", "regime", "glitch"):
+        return "no_change", None
+    if kind == "departure":
+        return "insufficient_data", None
+
     bt, by = compress(times, values)
     if len(by) < 12:
         return "insufficient_data", None
@@ -390,9 +520,16 @@ def classify(t, v):
         return label, None
 
     onset = confirm(times, onset_of(bt, by, s, label))
-    if onset is None:
-        onset = clamp(times, onset_of(bt, by, s, label))
-    return label, onset
+    if onset is not None:
+        # A change can confirm and still sit in the brief's exclusion band: too few post-onset
+        # readings, or a post span under 14 days.
+        if ambiguous(times, onset):
+            return "insufficient_data", None
+        return label, onset
+
+    if ambiguous(times, onset_of(bt, by, s, label)):
+        return "insufficient_data", None
+    return label, clamp(times, onset_of(bt, by, s, label))
 
 
 def solve(t, v):
